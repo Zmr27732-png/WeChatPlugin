@@ -204,7 +204,7 @@ static void applyAntiRecallState(BOOL enabled) { (void)enabled; }
 static void initAntiRecallHookIfNeeded(void) {}
 #endif
 
-// MARK: - Multi-Instance via pure ObjC runtime swizzling (zero Dobby)
+// MARK: - Multi-Instance & Independent Window Focus Fix (zero Dobby)
 
 @interface NSRunningApplication (WeChatHelperMultiInstance)
 @end
@@ -221,6 +221,49 @@ static void initAntiRecallHookIfNeeded(void) {}
         return @[];
     }
     return [self wch_runningApplicationsWithBundleIdentifier:bundleIdentifier];
+}
+
+@end
+
+@interface NSWorkspace (WeChatHelperFocusFix)
+@end
+
+@implementation NSWorkspace (WeChatHelperFocusFix)
+
+- (void)wch_openApplicationAtURL:(NSURL *)applicationURL
+                   configuration:(NSWorkspaceOpenConfiguration *)configuration
+               completionHandler:(void (^)(NSRunningApplication *app, NSError *error))completionHandler {
+    NSURL *selfURL = [[NSBundle mainBundle] bundleURL];
+    BOOL isSelfApp = (applicationURL && selfURL &&
+                      [[applicationURL standardizedURL].path isEqualToString:[selfURL standardizedURL].path]);
+    BOOL wantsNewInstance = (configuration && configuration.createsNewApplicationInstance);
+
+    if (isSelfApp && !wantsNewInstance) {
+        // WeChat calls openApplicationAtURL: on its own .app bundle when clicking the
+        // menu bar status icon or bringing itself to front. LaunchServices always activates
+        // the first (primary) instance for a given bundle path, which causes the main window
+        // to pop up together with the secondary instance. Activate ONLY the current PID.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp unhide:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [[NSRunningApplication currentApplication]
+                activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+            if (@available(macOS 14.0, *)) {
+                [NSApp activate];
+            }
+            if (completionHandler) {
+                completionHandler([NSRunningApplication currentApplication], nil);
+            }
+        });
+        return;
+    }
+
+    [self wch_openApplicationAtURL:applicationURL
+                     configuration:configuration
+                 completionHandler:completionHandler];
 }
 
 @end
@@ -352,6 +395,14 @@ static void swizzleMultiInstance(void) {
     if (orig && swiz) {
         method_exchangeImplementations(orig, swiz);
         NSLog(@"[WeChatHelper] Multi-instance swizzle installed.");
+    }
+
+    Class wsCls = [NSWorkspace class];
+    Method wsOrig = class_getInstanceMethod(wsCls, @selector(openApplicationAtURL:configuration:completionHandler:));
+    Method wsSwiz = class_getInstanceMethod(wsCls, @selector(wch_openApplicationAtURL:configuration:completionHandler:));
+    if (wsOrig && wsSwiz) {
+        method_exchangeImplementations(wsOrig, wsSwiz);
+        NSLog(@"[WeChatHelper] Independent focus swizzle installed.");
     }
 }
 

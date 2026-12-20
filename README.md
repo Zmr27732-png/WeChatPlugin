@@ -15,6 +15,7 @@
 - **微信多开**
   - 绕过微信 4.x 全局文件锁 `lock/lock.ini` 与 `NSRunningApplication` 单实例检查；
   - 保留单账号目录级锁，防止同一账号被误登两次损坏聊天数据库；
+  - 拦截 `NSWorkspace openApplicationAtURL:` 激活调用，修复点击多开窗口/状态栏图标时连带把主窗口一起弹出的问题，各实例窗口独立唤起；
   - 微信顶部菜单栏新增 **「微信增强」 → 「登录新微信（多开）」**（快捷键 `⇧⌘N`），也支持终端直接执行 `open -n /Applications/WeChat.app`。
 - **静默防撤回**
   - 仅拦截收到的对方 `<sysmsg type="revokemsg">` 撤回指令，原消息完整保留；
