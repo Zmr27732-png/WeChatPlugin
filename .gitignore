@@ -1,0 +1,5 @@
+build/
+*.dylib
+*.bak
+*.original
+.DS_Store
