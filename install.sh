@@ -65,7 +65,7 @@ mkdir -p "$BUILD_DIR"
 echo "[WeChatPlugin] 正在编译 WeChatHelper.dylib ..."
 /usr/bin/clang++ -dynamiclib -fobjc-arc -O2 -Wall -Wextra \
     -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 \
-    -framework Cocoa \
+    -framework Cocoa -framework UserNotifications \
     -install_name "$PLUGIN_INSTALL_PATH" \
     "$REPO_DIR/src/WeChatHelper.mm" \
     -o "$BUILD_DIR/WeChatHelper.dylib"

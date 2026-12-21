@@ -1,12 +1,23 @@
 #import <Cocoa/Cocoa.h>
+#import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <stdint.h>
 #import <string.h>
 #import <stdatomic.h>
+#import <unistd.h>
 
 static NSString *const kAntiRecallEnabledKey = @"WeChatHelper_SilentAntiRecallEnabled";
+static NSString *const kNotifSenderPidKey = @"wch_sender_pid";
+static NSString *const kNotifRelayName = @"com.wechathelper.notif.relay";
+
+static CFAbsoluteTime gLastBecameActiveTime = 0;
+static CFAbsoluteTime gLastReopenTime = 0;
+static BOOL gHadVisibleWindowBeforeReopen = YES;
+static CFAbsoluteTime gSuppressReopenUntil = 0;
+static BOOL gAllowOurOwnReopen = NO;
+static CFAbsoluteTime gLastOwnNotifHandledTime = 0;
 
 // Built-in writable __DATA dispatch slot pointer for OnRevokeMsg (WeChat 4.1.7 / 4.1.8)
 #if defined(__x86_64__)
@@ -268,6 +279,243 @@ static void initAntiRecallHookIfNeeded(void) {}
 
 @end
 
+// MARK: - Per-Instance Notification Isolation (UNUserNotificationCenter)
+
+static NSMutableSet<NSString *> *gSwizzledNotifDelegateClasses = nil;
+static NSMutableSet<NSString *> *gSwizzledAppDelegateClasses = nil;
+
+static BOOL hasAnyVisibleMainWindow(void) {
+    for (NSWindow *win in [NSApp windows]) {
+        if ([win isVisible] && ![win isMiniaturized] && win.frame.size.width > 100 && win.frame.size.height > 100) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void hookAppDelegateReopenIfNeeded(void) {
+    id<NSApplicationDelegate> delegate = [NSApp delegate];
+    if (!delegate) return;
+    Class cls = [delegate class];
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gSwizzledAppDelegateClasses = [NSMutableSet set];
+    });
+    @synchronized(gSwizzledAppDelegateClasses) {
+        NSString *clsName = NSStringFromClass(cls);
+        if (!clsName || [gSwizzledAppDelegateClasses containsObject:clsName]) return;
+
+        SEL origSel = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
+        Method origMethod = class_getInstanceMethod(cls, origSel);
+        if (!origMethod) return;
+
+        IMP origIMP = method_getImplementation(origMethod);
+        typedef BOOL (*OrigReopenFn)(id, SEL, NSApplication *, BOOL);
+        OrigReopenFn origFn = (OrigReopenFn)origIMP;
+
+        IMP newIMP = imp_implementationWithBlock(^BOOL(id selfObj, NSApplication *sender, BOOL flag) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (!gAllowOurOwnReopen && now < gSuppressReopenUntil) {
+                NSLog(@"[WeChatHelper] Suppressed unwanted reopen on myPid=%d", (int)getpid());
+                return NO;
+            }
+            if (!gAllowOurOwnReopen) {
+                gHadVisibleWindowBeforeReopen = flag || hasAnyVisibleMainWindow();
+                gLastReopenTime = now;
+            }
+            return origFn(selfObj, origSel, sender, flag);
+        });
+
+        method_setImplementation(origMethod, newIMP);
+        [gSwizzledAppDelegateClasses addObject:clsName];
+        NSLog(@"[WeChatHelper] AppDelegate reopen guard installed on %@", clsName);
+    }
+}
+
+static void suppressUnwantedPrimaryWake(void) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    gSuppressReopenUntil = now + 1.5;
+
+    // If usernoted just reopened our window from closed state, hide/close it back immediately.
+    if (now - gLastReopenTime < 1.5 && !gHadVisibleWindowBeforeReopen) {
+        for (NSWindow *win in [NSApp windows]) {
+            if ([win isVisible] && win.frame.size.width > 100) {
+                [win orderOut:nil];
+            }
+        }
+        [NSApp hide:nil];
+    } else if (now - gLastBecameActiveTime < 2.0) {
+        [NSApp hide:nil];
+    }
+}
+
+static void activateCurrentInstanceOnly(void) {
+    [NSApp unhide:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [[NSRunningApplication currentApplication]
+        activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+    [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    }
+}
+
+static void hookNotificationDelegateClass(Class cls) {
+    if (!cls) return;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gSwizzledNotifDelegateClasses = [NSMutableSet set];
+    });
+    @synchronized(gSwizzledNotifDelegateClasses) {
+        NSString *clsName = NSStringFromClass(cls);
+        if (!clsName || [gSwizzledNotifDelegateClasses containsObject:clsName]) return;
+
+        SEL origSel = @selector(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:);
+        Method origMethod = class_getInstanceMethod(cls, origSel);
+        if (!origMethod) return;
+
+        IMP origIMP = method_getImplementation(origMethod);
+        typedef void (*OrigFn)(id, SEL, UNUserNotificationCenter *, UNNotificationResponse *, void (^)(void));
+        OrigFn origFn = (OrigFn)origIMP;
+
+        IMP newIMP = imp_implementationWithBlock(^(id selfObj,
+                                                   UNUserNotificationCenter *center,
+                                                   UNNotificationResponse *response,
+                                                   void (^completionHandler)(void)) {
+            int myPid = (int)getpid();
+            NSNumber *senderPid = response.notification.request.content.userInfo[kNotifSenderPidKey];
+            int targetPid = senderPid ? senderPid.intValue : myPid;
+            NSLog(@"[WeChatHelper] Notif click: myPid=%d senderPid=%@", myPid, senderPid);
+
+            // Always broadcast the true owning PID to ALL WeChat instances so that:
+            // - the primary PID (which macOS usernoted wakes via LaunchServices) suppresses/hides itself if targetPid != primaryPid
+            // - the true owning PID activates itself cleanly even if usernoted delivered the XPC callback to a different PID
+            NSString *targetPidStr = [NSString stringWithFormat:@"%d", targetPid];
+            [[NSDistributedNotificationCenter defaultCenter]
+                postNotificationName:kNotifRelayName
+                              object:targetPidStr
+                            userInfo:nil
+                  deliverImmediately:YES];
+
+            if (targetPid != myPid) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    suppressUnwantedPrimaryWake();
+                });
+                if (completionHandler) {
+                    completionHandler();
+                }
+                return;
+            }
+
+            // Notification belongs to THIS process; handle normally and bring ONLY this window forward.
+            gLastOwnNotifHandledTime = CFAbsoluteTimeGetCurrent();
+            origFn(selfObj, origSel, center, response, completionHandler);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                activateCurrentInstanceOnly();
+            });
+        });
+
+        method_setImplementation(origMethod, newIMP);
+        [gSwizzledNotifDelegateClasses addObject:clsName];
+        NSLog(@"[WeChatHelper] Notification click filter installed on %@", clsName);
+    }
+}
+
+static void setupNotificationRelayObserver(void) {
+    // Observe ALL relay broadcasts (object:nil) so non-target instances (especially the primary
+    // PID woken by macOS usernoted) can immediately suppress/hide themselves!
+    [[NSDistributedNotificationCenter defaultCenter]
+        addObserverForName:kNotifRelayName
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        NSString *targetStr = [note.object isKindOfClass:[NSString class]] ? (NSString *)note.object : nil;
+        if (!targetStr || targetStr.length == 0) return;
+        int targetPid = [targetStr intValue];
+        int myPid = (int)getpid();
+        if (targetPid <= 0) return;
+
+        if (targetPid != myPid) {
+            NSLog(@"[WeChatHelper] Suppressing non-target myPid=%d for targetPid=%d", myPid, targetPid);
+            suppressUnwantedPrimaryWake();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (CFAbsoluteTimeGetCurrent() < gSuppressReopenUntil && [NSApp isActive]) {
+                    [NSApp hide:nil];
+                }
+            });
+            return;
+        }
+
+        NSLog(@"[WeChatHelper] Received notif relay for myPid=%d", myPid);
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        // If we didn't already receive didReceiveNotificationResponse directly,
+        // ask WeChat's own app delegate to reopen/show its main window.
+        if (now - gLastOwnNotifHandledTime > 1.0) {
+            id<NSApplicationDelegate> appDelegate = [NSApp delegate];
+            if (appDelegate && [appDelegate respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)]) {
+                gAllowOurOwnReopen = YES;
+                [appDelegate applicationShouldHandleReopen:NSApp hasVisibleWindows:NO];
+                gAllowOurOwnReopen = NO;
+            }
+        }
+        activateCurrentInstanceOnly();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            activateCurrentInstanceOnly();
+        });
+    }];
+
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSApplicationDidBecomeActiveNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        (void)note;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now < gSuppressReopenUntil) {
+            [NSApp hide:nil];
+            return;
+        }
+        gLastBecameActiveTime = now;
+    }];
+}
+
+@interface UNUserNotificationCenter (WeChatHelperIsolation)
+@end
+
+@implementation UNUserNotificationCenter (WeChatHelperIsolation)
+
+- (void)wch_addNotificationRequest:(UNNotificationRequest *)request
+             withCompletionHandler:(void (^)(NSError *error))completionHandler {
+    if (request && request.content) {
+        UNMutableNotificationContent *mc = [request.content mutableCopy];
+        if (mc) {
+            NSMutableDictionary *ui = mc.userInfo
+                                          ? [mc.userInfo mutableCopy]
+                                          : [NSMutableDictionary dictionary];
+            ui[kNotifSenderPidKey] = @((int)getpid());
+            mc.userInfo = ui;
+            request = [UNNotificationRequest requestWithIdentifier:request.identifier
+                                                           content:mc
+                                                           trigger:request.trigger];
+        }
+    }
+    [self wch_addNotificationRequest:request withCompletionHandler:completionHandler];
+}
+
+- (void)wch_setDelegate:(id<UNUserNotificationCenterDelegate>)delegate {
+    if (delegate) {
+        hookNotificationDelegateClass([delegate class]);
+    }
+    [self wch_setDelegate:delegate];
+}
+
+@end
+
 // MARK: - Menu Controller
 
 @interface WeChatHelperMenuController : NSObject
@@ -404,6 +652,21 @@ static void swizzleMultiInstance(void) {
         method_exchangeImplementations(wsOrig, wsSwiz);
         NSLog(@"[WeChatHelper] Independent focus swizzle installed.");
     }
+
+    Class unCls = [UNUserNotificationCenter class];
+    if (unCls) {
+        Method addOrig = class_getInstanceMethod(unCls, @selector(addNotificationRequest:withCompletionHandler:));
+        Method addSwiz = class_getInstanceMethod(unCls, @selector(wch_addNotificationRequest:withCompletionHandler:));
+        if (addOrig && addSwiz) {
+            method_exchangeImplementations(addOrig, addSwiz);
+        }
+        Method delOrig = class_getInstanceMethod(unCls, @selector(setDelegate:));
+        Method delSwiz = class_getInstanceMethod(unCls, @selector(wch_setDelegate:));
+        if (delOrig && delSwiz) {
+            method_exchangeImplementations(delOrig, delSwiz);
+        }
+        NSLog(@"[WeChatHelper] Notification isolation swizzle installed.");
+    }
 }
 
 __attribute__((constructor))
@@ -411,6 +674,7 @@ static void WeChatHelperInit(void) {
     @autoreleasepool {
         swizzleMultiInstance();
         initAntiRecallHookIfNeeded();
+        setupNotificationRelayObserver();
 
         [[NSNotificationCenter defaultCenter]
             addObserverForName:NSApplicationDidFinishLaunchingNotification
@@ -419,11 +683,17 @@ static void WeChatHelperInit(void) {
                     usingBlock:^(NSNotification *note) {
             (void)note;
             initAntiRecallHookIfNeeded();
+            hookAppDelegateReopenIfNeeded();
+            id<UNUserNotificationCenterDelegate> notifDelegate = [[UNUserNotificationCenter currentNotificationCenter] delegate];
+            if (notifDelegate) {
+                hookNotificationDelegateClass([notifDelegate class]);
+            }
             [[WeChatHelperMenuController shared] installMenuIfNeeded];
             // Qt may rebuild the menu bar shortly after launch; ensure our menu stays attached
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 initAntiRecallHookIfNeeded();
+                hookAppDelegateReopenIfNeeded();
                 [[WeChatHelperMenuController shared] installMenuIfNeeded];
             });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
